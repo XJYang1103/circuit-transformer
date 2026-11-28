@@ -66,12 +66,23 @@ class Attention(nn.Module):
         self.value = projection()
         self.output = projection()
 
-    def forward(self, query, memory, mask, cache=None, dtype=torch.float32):
+    def project_memory(self, memory, dtype=torch.float32):
+        """Project a fixed cross-attention memory once for an inference session."""
+        def project(layer):
+            return F.linear(memory.to(dtype), layer.weight.to(dtype)).reshape(
+                memory.shape[0], memory.shape[1], self.heads, self.head_dim)
+        return dict(key=project(self.key), value=project(self.value))
+
+    def forward(self, query, memory, mask, cache=None, dtype=torch.float32,
+                projected_memory=None):
         def project(layer, x):
             return F.linear(x.to(dtype), layer.weight.to(dtype)).reshape(
                 x.shape[0], x.shape[1], self.heads, self.head_dim)
-        q, k, v = (project(self.query, query), project(self.key, memory),
-                   project(self.value, memory))
+        q = project(self.query, query)
+        if projected_memory is None:
+            k, v = project(self.key, memory), project(self.value, memory)
+        else:
+            k, v = projected_memory['key'], projected_memory['value']
         if cache is not None:
             k = torch.cat((cache['key'].to(dtype), k), dim=1)
             v = torch.cat((cache['value'].to(dtype), v), dim=1)
@@ -101,13 +112,13 @@ class TransformerBlock(nn.Module):
             self.cross_norm = Float32LayerNorm(width, eps=1e-6)
 
     def forward(self, x, mask, memory=None, cross_mask=None, cache=None,
-                dtype=torch.float32):
+                dtype=torch.float32, cross_cache=None):
         x = x.to(dtype)
         normalized = self.self_norm(x)
         x = x + self.self_attention(normalized, normalized, mask, cache, dtype)
         if memory is not None:
             x = x + self.cross_attention(self.cross_norm(x), memory, cross_mask,
-                                         dtype=dtype)
+                                         dtype=dtype, projected_memory=cross_cache)
         y = F.linear(self.output_norm(x).to(dtype), self.intermediate.weight.to(dtype),
                      self.intermediate.bias.to(dtype)).relu()
         return x + F.linear(y, self.output.weight.to(dtype), self.output.bias.to(dtype))
@@ -124,10 +135,11 @@ class TransformerStack(nn.Module):
         self.output_normalization = Float32LayerNorm(width, eps=1e-6)
 
     def forward(self, x, mask, memory=None, cross_mask=None, cache=None,
-                dtype=torch.float32):
+                dtype=torch.float32, cross_cache=None):
         for i, layer in enumerate(self.layers):
             x = layer(x, mask, memory, cross_mask,
-                      None if cache is None else cache[str(i)], dtype)
+                      None if cache is None else cache[str(i)], dtype,
+                      None if cross_cache is None else cross_cache[str(i)])
         return self.output_normalization(x)
 
 

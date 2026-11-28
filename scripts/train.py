@@ -85,22 +85,10 @@ def check_data_dir(path):
             "then point paths.data_dir at the directory that directly holds\n"
             "the .json files." % path)
 
-    entries = sorted(os.listdir(path))
+    from circuit_transformer.dataset_paths import dataset_files
+    entries = dataset_files(path)
     if not entries:
-        sys.exit("Training data directory is empty:\n  %s" % path)
-
-    subdirs = [e for e in entries if os.path.isdir(os.path.join(path, e))]
-    if subdirs:
-        # The published archive ships a single top-level directory, so
-        # unzipping without stripping it leaves you exactly one level too high.
-        sys.exit(
-            "Training data directory contains %d subdirector%s (e.g. %r).\n"
-            "train() treats every directory entry as a training file, so\n"
-            "point paths.data_dir one level deeper:\n"
-            "  %s"
-            % (len(subdirs), "y" if len(subdirs) == 1 else "ies",
-               subdirs[0], os.path.join(path, subdirs[0])))
-
+        sys.exit("Training data directory has no JSON files: " + path)
     return len(entries)
 
 

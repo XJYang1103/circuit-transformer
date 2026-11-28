@@ -1,6 +1,7 @@
 """Training helpers kept separate from the circuit search algorithm."""
 import os
 import copy
+from .dataset_paths import dataset_files
 from contextlib import nullcontext
 
 import numpy as np
@@ -62,11 +63,11 @@ def train_circuit(owner, train_data_dir, ckpt_save_path=None, validation_split=0
         raise ValueError('batch_size must be positive')
     if not 0 <= initial_epoch < epochs:
         raise ValueError('Expected 0 <= initial_epoch < epochs.')
-    files = sorted(os.listdir(train_data_dir))
+    files = dataset_files(train_data_dir)
     np.random.seed(0)
     np.random.shuffle(files)
     excluded = set(excluded_files or [])
-    files = [os.path.join(train_data_dir, name) for name in files if name not in excluded]
+    files = [os.path.join(train_data_dir, name) for name in files if name not in excluded and os.path.basename(name) not in excluded]
     if any(not os.path.isfile(path) for path in files):
         raise ValueError('Training data must contain files, not subdirectories.')
     split = int(len(files) * (1 - validation_split))

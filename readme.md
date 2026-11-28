@@ -450,3 +450,145 @@ data/
 
 训练结束后，以与训练相同的模型结构创建`CircuitTransformer`，通过`ckpt_path`或`load()`加载`ckpt/`下的权重，再调用`optimize()`优化电路。优化结果作为AIG列表返回；需要落盘时，显式调用`ct.write_aiger(optimized_aig, filename='/path/result.aag')`指定保存位置。
 
+## 三节点 Block 研究分支
+
+`circuit_transformer/block.py` 提供独立的 `BlockTransformer`、部分树环境与
+`block_search`，不改变上述原版 DFS 模型的训练或推理接口。a、c 为已知门时，
+联合动作填写 `(a.left, a.right.left, a.right.right)`，即 `(b,e,f)`。
+调度器先用单节点动作建立 c；c 若是输入则继续单节点填充。b、e、f 均可为
+16 个带极性的输入或 AND/NAND。门会产生新的待填子位置。
+
+模型将源电路和含有显式空位的部分树编码，一次主干前向计算后输出 5832 项
+有序联合 logits，同时提供单节点回退头。六类的概率通过联合概率求和得到，
+并加入权重 0.1 的分类辅助损失；没有假设 b、e、f 独立。具体门类型、变量
+身份及极性保留在完整标签中，本版未单独训练 T/R 分类头，也未合并交换对称项。
+查询位置属于显式模型输入，不包含待预测标签；训练和搜索使用同一调度器。
+
+合法性通过 8 输入的全部 256 行真值表检查。每个空位允许任意布尔函数，
+逐层传播 AND/NAND 的可能输出上下界，排除不能补全为目标函数的部分树。
+Block 内每次赋值都检查，失败不会改变原状态。该检查保证无大小限制时存在
+布尔补全，不保证在给定深度/节点预算内找到补全；超限分支会失败。
+本版对所有输入行约束，尚未接入原版的局部 don't-care/FFW 优化。
+完成电路后按完整真值表合并等价/互补子树，恢复 DAG 共享；不合并尚未完成的状态。
+
+MCTS 使用完整 Block 的联合先验做 PUCT，按访问次数扩大候选集合，并以
+类别轮转组织候选提议；也可通过 `candidate_order='joint'` 按联合概率提议。
+这不是分层 PUCT。先验保留模型的原始概率，未按
+合法候选重新归一化。无合法 Block 时退回单节点；只有完成且真值表核验通过
+的电路才可替换原电路。原电路始终作为 incumbent，因此返回等价性和门数
+不劣于原电路不能用来证明搜索有效，需要同时检查 `completed`、门数改善及
+Block 边数。尚未实现 Transposition Table。
+
+### 双 V100 长任务
+
+配置位于 `configs/train_block_v100.json`：300 万条原始配对电路、每条 4 个
+上下文、按原始文件划分 98%/2% 训练验证；超长、超深或显式常量样本计数后
+跳过，不截断成错误标签。每条电路固定做一次共同的 NPN 增强；Block/单节点
+上下文目标比例为 3:1，无 Block 的电路全部使用单节点。数据编码为内存映射
+数组，约需 43GB 本地空间。验证默认使用固定的前 40 个批次/卡，非完整验证集。
+
+```bash
+PY=/home/xiejinyang/miniforge3/envs/circuit_transformer_py312/bin/python
+$PY scripts/run_block_job.py --config configs/train_block_v100.json
+```
+
+启动器为每次运行复制代码快照，先准备数据，再自动启动两卡 DDP FP16。
+每卡 micro-batch 128、累积 2 次，有效 batch 512；主干 width=512、12 层/侧，
+约 9160 万参数。正式训练从随机权重开始，AdamW、学习率 2e-4、1000 步 warmup，
+随后余弦衰减。运行前 30 步估算总步数，预留约 10% 时间用于验证与存盘，
+并独立检查 60 小时训练时限。准备数据的目标为 300 万电路；若机械盘读取
+较慢，编码约 5.5 小时后保留已完成的样本并进入训练，实际数量以 manifest
+为准。准备阶段另有 6 小时硬限，总预算约 66 小时。
+状态和日志位于运行目录：
+
+- `status.json`：preparing/training/completed/failed、PID、实际启动命令。
+- `prepare.log`、`data/manifest.json`：编码进度、实际样本数、跳过原因。
+- `train.log`、`training/metrics.jsonl`：训练吞吐量、显存、损失及验证指标。
+- `training/latest.pt`：每 30 分钟保存；`best.pt`：最佳验证损失。
+- `training/finished.json`：训练结束时写入；未出现此文件不代表已完成。
+
+Block 断点包含模型、优化器、梯度缩放、步数、epoch 与数据位置，支持
+`train_block.py train ... --resume <latest.pt>`，需保持同一数据、模型和有效 batch。
+总步数或训练时间预算也会恢复。它与原版 token 模型权重格式不同。
+
+改变 GPU 数量续训时，保持 `micro_batch × GPU 数量 × accumulation` 不变。
+例如双卡每卡 128、累积 2 次，可以改为单卡 128、累积 4 次，均为有效 batch
+512。断点恢复会根据原配置换算当前 epoch 已消费的全局样本数，避免直接沿用
+每卡 batch 偏移导致重复读取。优化器、梯度缩放、步数与学习率进度均恢复；
+浮点累加顺序改变，因此不保证与双卡逐位相同。保留原时间预算会减少实际完成
+的训练步数。验证批次数随卡数调整，可保持固定验证样本集合。
+
+```bash
+$PY scripts/optimize_block.py --checkpoint runs/block_v100_20261127/training/best.pt \
+  --input sample.aag --output result.aag --playouts 128 --device cuda:0
+```
+
+推理默认开启源 Encoder 输出缓存和各 Decoder 层交叉注意力 K/V 缓存，同一个
+电路在一次搜索中只编码一次。Decoder 复用上一次输入中 Token 和树位置均未
+改变的最长前缀；填门插入子节点、MCTS 回退或换分支时，从第一个变化的位置
+截断 K/V 并重算后缀。只保留最近一个前缀，避免缓存随搜索节点数无限增长。
+不同源电路隔离缓存，搜索结束后释放会话。推理只运行当前需要的单节点或
+联合预测头，跳过训练辅助分类和未使用的主干词表投影。
+
+这些推理优化兼容已有权重，不改变训练模型的参数结构。FP32 一致性测试涵盖
+树编辑、重复状态、回退和换源；FP16 不同矩阵尺寸可能带来微小舍入差异，
+因而个别搜索轨迹不保证逐位一致，完整电路仍逐次做真值表等价性核验。
+
+```python
+result, stats = block_search(model, roots, optimized_inference=True,
+                             candidate_order='stratified', merge_completed=True)
+# 与旧路径做消融：optimized_inference=False, merge_completed=False
+# stats 记录 encoder_calls、decoder_tokens、full_decoder_tokens、reused_prefix_tokens。
+```
+
+可用 `scripts/assess_block_checkpoint.py --compare-legacy` 在相同权重、相同样本及
+搜索参数下比较缓存前后；加 `--no-merge-completed` 可单独隔离缓存效果。
+它仍是小样本诊断，训练吞吐量不能当作推理加速比，更多搜索遍历也不能与
+原版贪心解码直接当作等预算比较。
+
+### 有根 DFS 片段（1 或 3 节点，新模型）
+
+`dfs_block.py` 定义新的 `DFSBlockTransformer`，与上面的 `(b,e,f)` 权重格式
+分离。根为输入时只生成 1 节点；根为 AND/NAND 时生成接下来的 3 个 DFS
+节点。第二项为输入时第三项是根的右孩子；第二项为门时第三项是左孙节点。
+18 种节点 Token 全部保留，语法动作共有 `16 + 2×18×18 = 664` 种。
+
+联合分布为 `P(t1|H) P(t2|H,t1) P(t3|H,t1,t2)`，输入根只使用第一项。
+主干是原版 20 词表 DFS Transformer；第二、第三条件头读取前面 Token 的
+Embedding 和实际树位置。训练以完整电路的因果前缀提供上下文，gate 片段
+使用后两个正确标签训练条件头；预测三项全对的指标要求前面项也正确。
+主损失按实际节点数归一化，另加 0.1 倍原版逐节点辅助损失。
+
+主干由原版预训练权重初始化，微调学习率 1e-5；新条件头学习率 2e-4。
+原 `(b,e,f)` 优化器不用于新模型。配置见 `configs/train_dfs_fragment_v100.json`。
+GPU 0 单卡 micro-batch 128、累积 4 次，有效 batch 为 512 条电路；不是旧的
+512 个部分树上下文，因此两种训练吞吐量不可直接当作加速比比较。
+
+数据沿用旧清单的电路级训练/验证划分，重新编码完整 DFS 目标，不复用旧
+Block 标签。目标 30 万条训练电路、固定 512 条验证电路，超长/常量样本不
+截断。首次训练分片可用后即开始 GPU 训练，其余电路继续编码；新分片在
+epoch 边界接入。分片不可变，manifest 原子更新。源编码、交叉注意力及
+Decoder 前缀缓存共享既有实现；宏动作在原 `LogicNetworkEnv` 中逐 Token
+检查合法性、保留功能哈希和门剪枝，失败动作不改变父环境。
+
+```bash
+$PY scripts/train_dfs_block.py launch --config configs/train_dfs_fragment_v100.json \
+  --run runs/dfs_fragment_v100_20261128
+# 上面的启动已执行；新任务需使用新目录，避免覆盖。
+$PY scripts/optimize_dfs_block.py \
+  --checkpoint runs/dfs_fragment_v100_20261128/training/latest.pt \
+  --input sample.aag --output result.aag --playouts 8 --device cuda:0
+```
+
+`--mode verified` 启用贪心 DFS 的批量核对。轻量头提出门节点后的两个 Token，
+主干在一次缓存前向中核对可追加的节点，逐位置沿用原合法掩码和贪心打分。
+遇到分歧时提交主干选出的节点，剩余草稿由下次缓存前向截断。此模式适合
+追求单次生成延迟的场景。默认 MCTS 模式仍可用 `--playouts` 调整搜索预算，
+搜索会先用根节点掩码筛候选，再复用相同的合法中间状态。
+
+状态、编码日志、训练日志分别位于运行目录的 `status.json`、`prepare.log`、
+`train.log`。`training/latest.pt` 首次在第 10 步保存，之后每 10 分钟保存；
+`best.pt` 根据每 500 步的固定验证集损失保存。断点包含优化器、缩放器、当前
+epoch 的数据清单和偏移，可用 `train ... --resume <latest.pt>` 恢复。配置中的
+绝对 `deadline_utc` 在恢复时保持不变，不因重启延长训练。
+

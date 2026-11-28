@@ -262,6 +262,7 @@ datasets/
 .migration/
 
 # Training outputs
+run/
 runs/
 outputs/
 checkpoints/

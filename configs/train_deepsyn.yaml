@@ -21,10 +21,10 @@ paths:
   # 存放训练json文件的目录，train()会把该目录下所有文件都当作训练文件。
   # 从 README 中的数据集地址下载并解压；指向直接包含 .json 文件的
   # `8_inputs_2_outputs_random_deepsyn/` 目录。
-  data_dir: ~/data/circuit-transformer/train/8_inputs_2_outputs_random_deepsyn
+  data_dir: /data/xiejinyang/data/circuit-transformer/train/8_inputs_2_outputs_random_deepsyn
   # 每次实验会生成带时间戳的独立子目录，保证不同调参实验不会互相覆盖
   # 模型文件为 `ckpt/model-<epoch>.pt`，运行目录还会保存 resolved_config.yaml。
-  output_root: ~/runs/circuit-transformer
+  output_root: /data/xiejinyang/runs/circuit-transformer
 model:
   # CircuitTransformer模型构造参数，全部显式写出，不依赖默认值，方便集中查看。
   #

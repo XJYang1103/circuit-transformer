@@ -1,0 +1,24 @@
+{
+  "selected_files": "/home/xiejinyang/projects/Circuit Transformer/runs/block_v100_20261127/data/selected_files.jsonl",
+  "pretrained_backbone": "/data/xiejinyang/runs/circuit-transformer/20261023-173337-deepsyn_8i2o_1/ckpt/model-0010.pt",
+  "max_train_circuits": 300000,
+  "validation_circuits": 512,
+  "prepare_workers": 6,
+  "train_workers": 2,
+  "micro_batch": 128,
+  "accumulation": 4,
+  "backbone_lr": 1e-05,
+  "head_lr": 0.0002,
+  "warmup_steps": 200,
+  "validate_every": 500,
+  "seed": 20261128,
+  "deadline_utc": "2026-11-29T19:37:03.348946+00:00",
+  "model": {
+    "num_inputs": 8,
+    "embedding_width": 512,
+    "num_layers": 12,
+    "num_attention_heads": 8,
+    "intermediate_size": 2048,
+    "max_tree_depth": 32
+  }
+}
