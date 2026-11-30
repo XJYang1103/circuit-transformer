@@ -586,6 +586,12 @@ $PY scripts/optimize_dfs_block.py \
 追求单次生成延迟的场景。默认 MCTS 模式仍可用 `--playouts` 调整搜索预算，
 搜索会先用根节点掩码筛候选，再复用相同的合法中间状态。
 
+验证模式也支持 `--block-size 4`、`5` 或 `8`。上限包含由主干选定的根节点；
+DFS 完成该根的子树时就结束片段。第 4 个节点起使用 `--draft-head` 提供的
+循环草稿头，权重需与 `--checkpoint` 的主干匹配。可用 `scripts/train_dfs_long_draft.py`
+冻结主干、单独训练该头，并用 `scripts/assess_dfs_long_draft.py` 在同一份权重和测试
+清单上比较长度。`--min-draft-confidence` 可在第 4 至第 8 个位置提前结束草稿。
+
 状态、编码日志、训练日志分别位于运行目录的 `status.json`、`prepare.log`、
 `train.log`。`training/latest.pt` 首次在第 10 步保存，之后每 10 分钟保存；
 `best.pt` 根据每 500 步的固定验证集损失保存。断点包含优化器、缩放器、当前

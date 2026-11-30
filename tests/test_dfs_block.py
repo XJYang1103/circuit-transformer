@@ -113,6 +113,61 @@ def test_verified_draft_rejects_wrong_tail_and_matches_greedy(monkeypatch, misma
     assert compute_tts(result, 3) == compute_tts(roots, 3)
 
 
+@pytest.mark.parametrize(('block_size', 'wrong_fourth', 'confidence'), [
+    (4, False, None), (5, False, None), (8, False, None), (5, True, None), (8, False, .65),
+])
+def test_long_draft_respects_cap_and_stops_at_rooted_subtree_boundary(monkeypatch, block_size, wrong_fourth,
+                                                                    confidence):
+    target = [g(g(x(), x(1), True), x(2)), x()]
+    roots = [g(target[0], x(2)), target[1]]
+    expected, positions = encode_aig(target, 3)
+    model = DFSBlockTransformer(num_inputs=3, embedding_width=64, num_layers=1, intermediate_size=128)
+
+    def hidden(source, env):
+        outputs = torch.arange(env.t + 1).float().reshape(1, -1, 1)
+        model._policy_session['outputs'] = outputs
+        return outputs[:, -1]
+
+    def scores(indices):
+        logits = torch.zeros(len(indices), model.n)
+        for row, index in enumerate(indices):
+            logits[row, expected[min(int(index.item()), len(expected) - 1)] - 2] = 1
+        return logits
+
+    class KnownTail:
+        def initial_state(self, context):
+            return context
+
+        def advance(self, state, token, next_position):
+            index = int(state.item()) + 2
+            preceding = 3 if wrong_fourth and index == 4 else expected[index - 1]
+            assert token.item() == preceding
+            assert next_position[0].tolist() == [(positions[index] >> i) & 1 for i in range(64)]
+            logits = scores(state + 2)
+            if wrong_fourth and index == 3:
+                # The fourth node remains legal but disagrees with the base
+                # model. The fifth proposal depends on this wrong prefix.
+                logits[0, 3 - 2] = 2.
+            return state + 1, logits
+
+    monkeypatch.setattr(model, '_search_hidden', hidden)
+    monkeypatch.setattr(model, '_first', scores)
+    monkeypatch.setattr(model, '_gate_context', lambda states, *_: states)
+    monkeypatch.setattr(model.second_head, 'forward', lambda states: scores(states + 1))
+    monkeypatch.setattr(model, '_third', lambda states, *_: scores(states + 2))
+
+    result, stats = dfs_block_verified_greedy(model, roots, block_size=block_size, long_head=KnownTail(),
+                                              min_draft_confidence=confidence,
+                                              include_generated_tokens=True)
+    assert stats['completed'] == 1
+    assert stats['generated_tokens'] == expected
+    assert encode_aig(result, 3)[0] == expected
+    tail_length = 2 if confidence else min(4, block_size - 1)
+    expected_counts = [1] * tail_length + [0] * (block_size - 1 - tail_length)
+    assert stats['draft_proposed_by_position'] == expected_counts
+    assert stats['draft_accepted_by_position'] == ([1, 1, 0, 0] if wrong_fourth else expected_counts)
+
+
 def test_joint_probabilities_are_normalized_and_keep_conditional_dependence():
     torch.set_num_threads(1)
     torch.manual_seed(50)

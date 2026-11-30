@@ -323,15 +323,20 @@ def dfs_block_search(model, roots, playouts=1, max_nodes=199, cpuct=1.5):
 
 
 @torch.no_grad()
-def dfs_block_verified_greedy(model, roots, max_nodes=199):
+def dfs_block_verified_greedy(model, roots, max_nodes=199, *, block_size=3, long_head=None,
+                              min_draft_confidence=None, include_generated_tokens=False):
     """Draft a rooted fragment, then batch the original masked greedy decisions.
 
     Every committed token is selected by the backbone's next-token head. Draft
     tails only change the grouping of decoder work. A disagreement discards
     the unaccepted tail, and the next query truncates the decoder cache there.
     """
-    if max_nodes < 1:
-        raise ValueError('max_nodes must be positive')
+    if max_nodes < 1 or not 1 <= block_size <= 8:
+        raise ValueError('max_nodes must be positive and block_size must be between 1 and 8')
+    if block_size > 3 and long_head is None:
+        raise ValueError('Fragments longer than three nodes require a trained long draft head')
+    if min_draft_confidence is not None and not 0 <= min_draft_confidence <= 1:
+        raise ValueError('Draft confidence must be between zero and one')
     roots = roots if isinstance(roots, list) else [roots]
     n, depth = model.config['num_inputs'], model.config['max_tree_depth']
     truth = compute_tts(roots, n)
@@ -339,7 +344,9 @@ def dfs_block_verified_greedy(model, roots, max_nodes=199):
     source = (source_tokens + [1], source_pos + [[0] * (2 * depth)])
     environment = LogicNetworkEnv(truth, n, max_tree_depth=depth,
                                   max_inference_tree_depth=min(16, depth), max_length=max_nodes + 1)
-    stats = dict(backbone_queries=0, drafted_tokens=0, accepted_draft_tokens=0, completed=0)
+    stats = dict(backbone_queries=0, drafted_tokens=0, accepted_draft_tokens=0, completed=0,
+                 draft_proposed_by_position=[0] * (block_size - 1),
+                 draft_accepted_by_position=[0] * (block_size - 1))
     def best_token(scores, mask):
         return int(np.argmax(np.where(mask, scores, -np.inf))) + 2
 
@@ -364,7 +371,7 @@ def dfs_block_verified_greedy(model, roots, max_nodes=199):
                 first = best_token(scores, environment.action_masks[-1][2:])
                 position = stack_to_encoding(environment.tree_stack, environment.cur_root_id, depth)
                 environment.step(first)
-                if first < model.gate_start or start + 3 > max_nodes:
+                if first < model.gate_start or block_size == 1 or start + 3 > max_nodes:
                     hidden, scores = None, None
                     continue
 
@@ -378,20 +385,48 @@ def dfs_block_verified_greedy(model, roots, max_nodes=199):
                 proposal = torch.cat((second_scores, third_scores), dim=0).cpu().numpy()
                 draft = copy_environment(environment)
                 masks, drafted = [], []
-                for tail_index in range(2):
-                    mask = draft.action_masks[-1][2:]
-                    if draft.success or not mask.any():
+                remaining_slots = 2
+                long_state = None
+                for tail_index in range(min(block_size, max_nodes - start) - 1):
+                    if not remaining_slots or draft.success:
                         break
-                    candidate_scores = proposal[0 if tail_index == 0 else drafted[0] - 1]
+                    mask = draft.action_masks[-1][2:]
+                    if not mask.any():
+                        break
+                    if tail_index < 2:
+                        candidate_scores = proposal[0 if tail_index == 0 else drafted[0] - 1]
+                    else:
+                        if long_state is None:
+                            long_state = long_head.initial_state(context)
+                            # Seed the recurrent state with the second node and
+                            # the actual position at which we placed the third.
+                            third_pos = torch.as_tensor(draft.positional_encodings[start + 2][None],
+                                                        device=hidden.device, dtype=torch.float32)
+                            second = torch.tensor([drafted[0]], device=hidden.device)
+                            long_state, _ = long_head.advance(long_state, second, third_pos)
+                        next_pos = stack_to_encoding(draft.tree_stack, draft.cur_root_id, depth)
+                        next_pos = torch.as_tensor(next_pos[None], device=hidden.device, dtype=torch.float32)
+                        previous = torch.tensor([drafted[-1]], device=hidden.device)
+                        long_state, next_scores = long_head.advance(long_state, previous, next_pos)
+                        candidate_scores = next_scores[0].cpu().numpy()
                     token = best_token(candidate_scores, mask)
+                    if tail_index >= 2 and min_draft_confidence is not None:
+                        legal_scores = candidate_scores[mask]
+                        confidence = 1. / np.exp(legal_scores - legal_scores.max()).sum()
+                        if confidence < min_draft_confidence:
+                            break
                     masks.append(mask)
                     drafted.append(token)
                     draft.step(token)
+                    remaining_slots += 1 if token >= model.gate_start else -1
+                    stats['draft_proposed_by_position'][tail_index] += 1
                 stats['drafted_tokens'] += len(drafted)
 
                 if not drafted or all(mask.sum() == 1 for mask in masks):
                     # No model verification is needed for uniquely legal tails.
                     stats['accepted_draft_tokens'] += len(drafted)
+                    for offset in range(len(drafted)):
+                        stats['draft_accepted_by_position'][offset] += 1
                     environment, hidden, scores = draft, None, None
                     continue
                 hidden = model._search_hidden(source, draft)
@@ -406,12 +441,15 @@ def dfs_block_verified_greedy(model, roots, max_nodes=199):
                         stats['accepted_draft_tokens'] += offset
                         hidden, scores = None, None
                         break
+                    stats['draft_accepted_by_position'][offset] += 1
                 else:
                     stats['accepted_draft_tokens'] += len(drafted)
                     environment, scores = draft, verification[-1]
             stats.update({k: cache[k] for k in ('encoder_calls', 'decoder_tokens', 'reused_prefix_tokens')})
     finally:
         model.train(was_training)
+    if include_generated_tokens:
+        stats['generated_tokens'] = list(environment.tokens)
     if environment.success:
         if compute_tts(environment.roots, n) != truth:
             raise AssertionError('Verified greedy violated logical equivalence')
