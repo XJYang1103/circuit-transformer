@@ -152,10 +152,11 @@ def main():
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--block-sizes', type=int, choices=(3, 4, 5, 8), nargs='+', default=(3, 4, 5, 8))
+    parser.add_argument('--block-sizes', type=int, choices=range(3, 9), nargs='+', default=(3, 4, 5, 8))
     parser.add_argument('--adaptive-confidence', type=float,
                         help='Add an up-to-eight-node mode with this minimum extension confidence')
     parser.add_argument('--repeats', type=int, default=2)
+    parser.add_argument('--skip-single-baseline', action='store_true')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--max-nodes', type=int, default=199)
     args = parser.parse_args()
@@ -197,7 +198,9 @@ def main():
     head = load_head(args.draft_head) if args.draft_head is not None else None
     reference_head = load_head(args.reference_draft_head) if args.reference_draft_head is not None else None
 
-    methods = {'single_skip_forced': partial(single_skip_forced, model, max_nodes=args.max_nodes)}
+    methods = {}
+    if not args.skip_single_baseline:
+        methods['single_skip_forced'] = partial(single_skip_forced, model, max_nodes=args.max_nodes)
     if reference_head is not None:
         methods.update({f'reference_block_{cap}': partial(dfs_block_verified_greedy, model, max_nodes=args.max_nodes,
                         block_size=cap, long_head=reference_head, include_generated_tokens=True)

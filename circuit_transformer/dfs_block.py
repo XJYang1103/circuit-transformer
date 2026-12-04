@@ -324,7 +324,8 @@ def dfs_block_search(model, roots, playouts=1, max_nodes=199, cpuct=1.5):
 
 @torch.no_grad()
 def dfs_block_verified_greedy(model, roots, max_nodes=199, *, block_size=3, long_head=None,
-                              min_draft_confidence=None, include_generated_tokens=False):
+                              min_draft_confidence=None, include_generated_tokens=False,
+                              on_verified_draft=None):
     """Draft a rooted fragment, then batch the original masked greedy decisions.
 
     Every committed token is selected by the backbone's next-token head. Draft
@@ -432,6 +433,9 @@ def dfs_block_verified_greedy(model, roots, max_nodes=199, *, block_size=3, long
                 hidden = model._search_hidden(source, draft)
                 stats['backbone_queries'] += 1
                 verification = model._first(cache['outputs'][0, start + 1:draft.t + 1]).cpu().numpy()
+                if on_verified_draft is not None and len(drafted) > 2:
+                    on_verified_draft(context, drafted, draft.positional_encodings[start + 1:draft.t],
+                                      masks, verification[:len(drafted)])
                 for offset, (token, mask) in enumerate(zip(drafted, masks)):
                     verified = best_token(verification[offset], mask)
                     if verified != token:
